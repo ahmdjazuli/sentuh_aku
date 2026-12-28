@@ -18,6 +18,7 @@ import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.util.Log
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -44,6 +45,13 @@ data class ClickTarget(
 
 class OverlayService : Service() {
 
+    companion object {
+        private const val TAG = "SentuhAkuOverlay"
+        private const val TAP_DURATION_MS = 120L
+        private const val DEFAULT_GESTURE_OFFSET_X = 0f
+        private const val DEFAULT_GESTURE_OFFSET_Y = 0f
+    }
+
     private lateinit var windowManager: WindowManager
     private lateinit var controlBar: LinearLayout
     private lateinit var countdownBadge: TextView
@@ -53,10 +61,12 @@ class OverlayService : Service() {
     private val targets = mutableListOf<ClickTarget>()
 
     private val handler = Handler(Looper.getMainLooper())
+    private var pendingClickRunnable: Runnable? = null
     private var isRunning = false
     private var showCountdown = true
     private var hapticOnClick = false
     private var lastHapticAtElapsedMs = 0L
+    private var lastCancelToastAtElapsedMs = 0L
     private var currentIndex = 0
     private var defaultDelayMs = 5000L
     private var defaultUseRandomRange = false
@@ -64,6 +74,8 @@ class OverlayService : Service() {
     private var defaultMaxDelayMs = 10000L
     private var initialX = 540f
     private var initialY = 1200f
+    private var gestureOffsetX = DEFAULT_GESTURE_OFFSET_X
+    private var gestureOffsetY = DEFAULT_GESTURE_OFFSET_Y
     private var mode = "single"
     private var currentSessionNonce = -1
 
@@ -102,6 +114,14 @@ class OverlayService : Service() {
                     .coerceAtLeast(defaultMinDelayMs)
                 initialX = json.optDouble("x", 540.0).toFloat()
                 initialY = json.optDouble("y", 1200.0).toFloat()
+                gestureOffsetX = json.optDouble(
+                    "gestureOffsetX",
+                    DEFAULT_GESTURE_OFFSET_X.toDouble()
+                ).toFloat()
+                gestureOffsetY = json.optDouble(
+                    "gestureOffsetY",
+                    DEFAULT_GESTURE_OFFSET_Y.toDouble()
+                ).toFloat()
                 showCountdown = json.optBoolean("showCountdown", true)
                 hapticOnClick = json.optBoolean("hapticOnClick", false)
 
@@ -137,9 +157,15 @@ class OverlayService : Service() {
         return START_NOT_STICKY
     }
 
+    private fun clearScheduledClicks() {
+        pendingClickRunnable?.let { handler.removeCallbacks(it) }
+        pendingClickRunnable = null
+        handler.removeCallbacks(countdownTicker)
+    }
+
     private fun rebuildTargets(configuredTargets: List<JSONObject>) {
         isRunning = false
-        handler.removeCallbacksAndMessages(null)
+        clearScheduledClicks()
         currentIndex = 0
 
         if (::playPauseBtn.isInitialized) playPauseBtn.text = "▶"
@@ -314,6 +340,20 @@ class OverlayService : Service() {
         }
     }
 
+    private fun syncTargetScreenCenter(target: ClickTarget, params: WindowManager.LayoutParams, markerSize: Int) {
+        if (target.view.isAttachedToWindow) {
+            val loc = IntArray(2)
+            target.view.getLocationOnScreen(loc)
+            val width = if (target.view.width > 0) target.view.width else markerSize
+            val height = if (target.view.height > 0) target.view.height else markerSize
+            target.x = loc[0] + width / 2f
+            target.y = loc[1] + height / 2f
+        } else {
+            target.x = params.x + markerSize / 2f
+            target.y = params.y + markerSize / 2f
+        }
+    }
+
     private fun addTargetMarker(
         initX: Float,
         initY: Float,
@@ -369,11 +409,21 @@ class OverlayService : Service() {
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    params.x = startX + (event.rawX - touchX).toInt()
-                    params.y = startY + (event.rawY - touchY).toInt()
-                    target.x = params.x + markerSize / 2f
-                    target.y = params.y + markerSize / 2f
+                    val metrics = resources.displayMetrics
+                    val maxLeft = (metrics.widthPixels - markerSize).coerceAtLeast(0)
+                    val maxTop = (metrics.heightPixels).coerceAtLeast(0)
+                    params.x = (startX + (event.rawX - touchX).toInt()).coerceIn(0, maxLeft)
+                    params.y = (startY + (event.rawY - touchY).toInt()).coerceIn(0, maxTop)
                     safeUpdateLayout(marker, params)
+                    syncTargetScreenCenter(target, params, markerSize)
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    syncTargetScreenCenter(target, params, markerSize)
+                    Log.d(
+                        TAG,
+                        "marker id=${target.id} raw=(${event.rawX}, ${event.rawY}) params=(${params.x}, ${params.y}) center=(${target.x}, ${target.y})"
+                    )
                     true
                 }
                 else -> false
@@ -382,6 +432,7 @@ class OverlayService : Service() {
 
         targets.add(target)
         windowManager.addView(marker, params)
+        marker.post { syncTargetScreenCenter(target, params, markerSize) }
     }
 
     private fun makeDraggable(view: View, params: WindowManager.LayoutParams) {
@@ -419,6 +470,12 @@ class OverlayService : Service() {
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     val wasDragging = isDragging
+                    if (wasDragging) {
+                        Log.d(
+                            TAG,
+                            "bar raw=(${event.rawX}, ${event.rawY}) params=(${params.x}, ${params.y})"
+                        )
+                    }
                     isDragging = false
                     wasDragging
                 }
@@ -445,7 +502,7 @@ class OverlayService : Service() {
             currentIndex = 0
             scheduleNextClick()
         } else {
-            handler.removeCallbacksAndMessages(null)
+            clearScheduledClicks()
             countdownBadge.text = "--"
         }
     }
@@ -477,25 +534,52 @@ class OverlayService : Service() {
             isRunning = false
             playPauseBtn.text = "▶"
             setMarkersTouchable(true)
-            handler.removeCallbacks(countdownTicker)
+            clearScheduledClicks()
             countdownBadge.text = "--"
             return
         }
 
         val target = targets[currentIndex]
+        val lp = target.view.layoutParams as WindowManager.LayoutParams
+        syncTargetScreenCenter(target, lp, 100)
+
         val computedDelayMs = resolveDelayMs(target)
         activeDelayMs = computedDelayMs
         nextClickAtElapsedMs = SystemClock.elapsedRealtime()
         applyCountdownVisibility()
 
-        service.tap(target.x, target.y) {
+        val displayMetrics = resources.displayMetrics
+        val maxX = (displayMetrics.widthPixels - 2).toFloat().coerceAtLeast(1f)
+        val maxY = (displayMetrics.heightPixels - 2).toFloat().coerceAtLeast(1f)
+        val clampedX = (target.x + gestureOffsetX).coerceIn(1f, maxX)
+        val clampedY = (target.y + gestureOffsetY).coerceIn(1f, maxY)
+
+        service.tap(clampedX, clampedY, durationMs = TAP_DURATION_MS) { success ->
             if (!isRunning) return@tap
+            Log.d(
+                TAG,
+                "tap id=${target.id} center=(${target.x}, ${target.y}) offset=($gestureOffsetX, $gestureOffsetY) at=($clampedX, $clampedY) success=$success"
+            )
             handler.post {
-                showTapFeedback(target)
+                showTapFeedback(target, gestureSucceeded = success)
+                if (!success) {
+                    val now = SystemClock.elapsedRealtime()
+                    if (now - lastCancelToastAtElapsedMs > 3000L) {
+                        lastCancelToastAtElapsedMs = now
+                        Toast.makeText(
+                            this,
+                            "Klik dibatalkan sistem di area ini.",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
             }
             currentIndex = (currentIndex + 1) % targets.size
             nextClickAtElapsedMs = SystemClock.elapsedRealtime() + computedDelayMs
-            handler.postDelayed({ scheduleNextClick() }, computedDelayMs)
+            pendingClickRunnable?.let { handler.removeCallbacks(it) }
+            val nextRunnable = Runnable { scheduleNextClick() }
+            pendingClickRunnable = nextRunnable
+            handler.postDelayed(nextRunnable, computedDelayMs)
         }
     }
 
@@ -526,8 +610,16 @@ class OverlayService : Service() {
         }
     }
 
-    private fun showTapFeedback(target: ClickTarget) {
-        triggerHapticFeedback()
+    private fun showTapFeedback(target: ClickTarget, gestureSucceeded: Boolean = true) {
+        if (gestureSucceeded) {
+            triggerHapticFeedback()
+        }
+
+        val activeStrokeColor = if (gestureSucceeded) {
+            Color.parseColor("#C5F1F8")
+        } else {
+            Color.parseColor("#FFE066")
+        }
 
         target.view.animate().cancel()
         target.view.scaleX = 1.28f
@@ -535,7 +627,7 @@ class OverlayService : Service() {
         target.view.background = GradientDrawable().apply {
             setColor(Color.parseColor("#CCFF6F36"))
             shape = GradientDrawable.OVAL
-            setStroke(7, Color.parseColor("#C5F1F8"))
+            setStroke(7, activeStrokeColor)
         }
         target.view.animate()
             .scaleX(1f)
@@ -555,7 +647,7 @@ class OverlayService : Service() {
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#44FF6F36"))
                 shape = GradientDrawable.OVAL
-                setStroke(6, Color.parseColor("#29B1E6"))
+                setStroke(6, if (gestureSucceeded) Color.parseColor("#29B1E6") else activeStrokeColor)
             }
             alpha = 0.95f
             scaleX = 0.45f
@@ -610,7 +702,7 @@ class OverlayService : Service() {
 
     override fun onDestroy() {
         isRunning = false
-        handler.removeCallbacksAndMessages(null)
+        clearScheduledClicks()
         if (::controlBar.isInitialized) safeRemoveView(controlBar)
         for (target in targets) {
             safeRemoveView(target.view)

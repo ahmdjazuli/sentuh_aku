@@ -3,11 +3,14 @@ package com.example.sentuh_aku
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.graphics.Path
+import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 
 class AutoClickAccessibilityService : AccessibilityService() {
 
     companion object {
+        private const val TAG = "SentuhAkuA11y"
+
         @Volatile
         var instance: AutoClickAccessibilityService? = null
     }
@@ -32,31 +35,44 @@ class AutoClickAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
-    fun tap(x: Float, y: Float, durationMs: Long = 40L, onDone: (() -> Unit)? = null) {
+    fun tap(
+        x: Float,
+        y: Float,
+        durationMs: Long = 80L,
+        onDone: ((success: Boolean) -> Unit)? = null
+    ) {
+        val safeDuration = durationMs.coerceIn(25L, 600L)
         val path = Path().apply {
             moveTo(x, y)
         }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceAtLeast(10L))
+        val stroke = GestureDescription.StrokeDescription(path, 0L, safeDuration)
         val gesture = GestureDescription.Builder()
             .addStroke(stroke)
             .build()
 
-        val dispatched = dispatchGesture(
-            gesture,
-            object : GestureResultCallback() {
-                override fun onCompleted(gestureDescription: GestureDescription?) {
-                    onDone?.invoke()
-                }
+        val dispatched = try {
+            dispatchGesture(
+                gesture,
+                object : GestureResultCallback() {
+                    override fun onCompleted(gestureDescription: GestureDescription?) {
+                        onDone?.invoke(true)
+                    }
 
-                override fun onCancelled(gestureDescription: GestureDescription?) {
-                    onDone?.invoke()
-                }
-            },
-            null
-        )
+                    override fun onCancelled(gestureDescription: GestureDescription?) {
+                        Log.w(TAG, "Gesture cancelled at ($x, $y) duration=${safeDuration}ms")
+                        onDone?.invoke(false)
+                    }
+                },
+                null
+            )
+        } catch (e: Exception) {
+            Log.e(TAG, "dispatchGesture error at ($x, $y)", e)
+            false
+        }
 
         if (!dispatched) {
-            onDone?.invoke()
+            Log.w(TAG, "dispatchGesture returned false at ($x, $y)")
+            onDone?.invoke(false)
         }
     }
 }
